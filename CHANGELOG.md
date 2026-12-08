@@ -4,6 +4,25 @@ Todos los cambios de esta librería. Formato [Keep a Changelog](https://keepacha
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-08
+
+### Added
+- Django: `BUCLI_PRICE_PLANS` ya no es obligatorio. Con `BUCLI_PLANS = ["basic", "pro"]`, un precio puede indicar su plan en Bucli con `metadata.bucli_plan`, así que un precio nuevo de un plan que ya existe no necesita un despliegue. Si el precio está en el mapa, manda el mapa; sin `BUCLI_PLANS`, esa metadata no se lee. `services.plan_of(price)` devuelve el plan que da un precio.
+- Django: con `BUCLI_PLANS`, `start_checkout`, `preview_plan_change` y `change_plan` consultan en Bucli cada precio que no esté en el mapa, aunque otro sí lo esté. Solo se venden los activos y recurrentes con `metadata.bucli_checkout = "true"`, también los puestos y adicionales; si tienen `bucli_plan`, debe ser uno de `BUCLI_PLANS`. Admiten hasta 20 ítems. Así, estos servicios no venden a una cuenta un precio acordado con otra. No controla las compras con una llave publicable (`pk_`) ni con un link de pago (ver el README).
+
+### Changed
+- Django: con varios ítems, `preview_plan_change` y `change_plan` lanzan `BillingStateError`, sin cambiar nada, si otro ítem pasara a fijar el plan o, con `BUCLI_PLANS`, si ningún ítem da uno (podrían reemplazar los puestos y cobrar un plan por cada uno). Con solo `BUCLI_PRICE_PLANS`, nada de esto cambia.
+- Django: con `BUCLI_PLANS`, un precio con plan vacío (`""`) en el mapa nunca tiene prioridad sobre uno que sí dé un plan.
+- Django: si una suscripción que no ha terminado usa un precio que no da ningún plan, ahora se registra un error en vez de una advertencia, con el ID de la suscripción y el de su `BillingAccount`. El mensaje anterior mostraba el segundo como si fuera el primero.
+- Django: `change_plan` revisa `proration_behavior` y `expected_amount` antes que el precio.
+- Django: `start_checkout`, `preview_plan_change` y `change_plan` consultan en Bucli cada precio, también los de `BUCLI_PRICE_PLANS` y sin `BUCLI_PLANS`, y lanzan `UnknownPrice` si alguno no existe o es privado (`private: true`); admiten hasta 20 ítems con formato `price_…`. Antes, con solo el mapa, no se consultaba ninguno.
+- Django: `start_checkout` lanza `AlreadySubscribed` antes de consultar los precios.
+- Django: `ensure_customer` (y `start_checkout`) sin `external_id`, o con `""`, usa la etiqueta de la cuenta (`bucli_account`) como `external_id`: busca el cliente por ella y la pone al crearlo. Ya no toma un cliente solo por su correo, salvo que la etiqueta pase de 120 caracteres. Las cuentas ya vinculadas no cambian; vincula antes con `services.link` las que tengan un cliente importado o creado sin `external_id`, o recibirán uno nuevo.
+- Django: la etiqueta `bucli_account` es `"<BUCLI_ACCOUNT_MODEL en minúsculas>:<pk>"` también con un modelo proxy, y al leerla no importan las mayúsculas del modelo y el pk se compara como lo lee el modelo.
+
+### Security
+- Django: una compra con el correo de una cuenta hecha por otra persona (link de pago o `pk_`) podía reemplazar su plan, y al cancelarla la cuenta quedaba cancelada. Ahora una suscripción sin la etiqueta de la cuenta (`metadata.bucli_account`) solo reemplaza a la que sigue cuando esa ya terminó (`not_tracked` si está en curso, pausada o esperando su primer pago), y `sync`/`bucli_sync` prefiere la etiquetada, mantiene la seguida mientras no termine y nunca toma una etiquetada para otra cuenta. Después de actualizar, corre `bucli_sync --all`: repara las cuentas afectadas cuya suscripción lleva la etiqueta (las demás, con `services.link`). `sync` usa el estado actual en Bucli de la suscripción que sigue, no la copia local.
+
 ## [0.6.0] - 2026-11-17
 
 ### Added
