@@ -3,8 +3,12 @@
 Required:
     ``BUCLI_SECRET_KEY``      ``sk_test_…`` (staging) or ``sk_live_…`` (production).
     ``BUCLI_WEBHOOK_SECRET``  The ``whsec_…`` of your endpoint in Bucli (a list during your own rotation).
-    ``BUCLI_PRICE_PLANS``     ``{"price_…": "pro", ...}``: Bucli's prices → your internal plans.
     ``BUCLI_ACCOUNT_MODEL``   ``"tenants.Tenant"``: the model that owns a subscription.
+
+Which plan a price gives (at least one of the two; the first one wins):
+    ``BUCLI_PRICE_PLANS``     ``{"price_…": "pro", ...}``: Bucli's prices → your internal plans.
+    ``BUCLI_PLANS``           ``["basic", "pro"]``: the plans a price may name by itself in Bucli, in its
+                              ``metadata.bucli_plan``. Without it, that metadata is never read.
 
 Optional:
     ``BUCLI_GRACE``           How long ``past_due`` keeps full access after ``current_period_end``
@@ -29,6 +33,8 @@ from bucli.constants import API_VERSION, DEFAULT_BASE_URL, SIGNATURE_TOLERANCE_S
 
 LAPSED_FREE = "free"
 LAPSED_READ_ONLY = "read_only"
+#: What ``BillingAccount.plan`` holds.
+PLAN_MAX_LENGTH = 64
 
 
 def _setting(name: str, default=None):
@@ -60,6 +66,19 @@ def price_plans() -> dict[str, str]:
     if not isinstance(value, dict):
         raise ImproperlyConfigured("BUCLI_PRICE_PLANS debe ser un dict {price_id: plan}.")
     return dict(value)
+
+
+def plans() -> frozenset[str]:
+    """The plans a price's ``metadata.bucli_plan`` may name."""
+    value = _setting("BUCLI_PLANS") or ()
+    if not isinstance(value, list | tuple | set | frozenset) or not all(
+        isinstance(plan, str) and plan and plan == plan.strip() and len(plan) <= PLAN_MAX_LENGTH for plan in value
+    ):
+        raise ImproperlyConfigured(
+            f'BUCLI_PLANS debe ser una lista de planes (["basic", "pro"]), cada uno de 1 a {PLAN_MAX_LENGTH} '
+            "caracteres y sin espacios al comienzo ni al final."
+        )
+    return frozenset(value)
 
 
 def account_model_label() -> str:

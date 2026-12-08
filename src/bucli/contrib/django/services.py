@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import datetime
 import logging
+import re
 from typing import Any
 
 from django.apps import apps
@@ -22,7 +23,7 @@ from django.utils import timezone
 from bucli.client import Bucli
 from bucli.constants import ENDED_STATUSES, RUNNING_STATUSES
 from bucli.contrib.django import conf
-from bucli.contrib.django.exceptions import AlreadySubscribed, NotSubscribed, UnknownPrice
+from bucli.contrib.django.exceptions import AlreadySubscribed, BillingStateError, NotSubscribed, UnknownPrice
 from bucli.contrib.django.models import BillingAccount
 from bucli.contrib.django.signals import subscription_changed
 from bucli.errors import InvalidRequestError
@@ -77,20 +78,55 @@ def parse_datetime(value: Any) -> datetime.datetime | None:
 ACCOUNT_METADATA_KEY = "bucli_account"
 
 
+#: The metadata key of a PRICE that names the plan it gives, one of ``BUCLI_PLANS``.
+PLAN_METADATA_KEY = "bucli_plan"
+#: The metadata key of a PRICE out of the map that an account may buy with these
+#: services: ``"true"``. Giving a plan is not being on sale: without it, they
+#: never sell a price agreed with one customer to another who sends its id.
+CHECKOUT_METADATA_KEY = "bucli_checkout"
+
+
 def account_label(account) -> str:
-    return f"{account._meta.label_lower}:{account.pk}"
+    """``"<BUCLI_ACCOUNT_MODEL in lowercase>:<pk>"``: the same for a proxy instance."""
+    return f"{conf.account_model_label().lower()}:{account.pk}"
+
+
+def _labeled_pk(label: str) -> Any:
+    """The pk a ``bucli_account`` label names (as the model's pk), or ``None``.
+    The model part ignores case, and the pk is read as the model reads it
+    (``"042"`` is ``42``; a UUID in capitals is the same UUID)."""
+    model_label, sep, pk = (label or "").rpartition(":")
+    if not sep or not pk or model_label.lower() != conf.account_model_label().lower():
+        return None
+    model = apps.get_model(conf.account_model_label())
+    try:
+        return model._meta.pk.to_python(pk)
+    except (ValueError, TypeError, ValidationError):
+        return None
 
 
 def account_from_label(label: str):
     """The SaaS account a ``bucli_account`` label names, or ``None``."""
-    model_label, sep, pk = (label or "").rpartition(":")
-    if not sep or not pk or model_label != conf.account_model_label().lower():
+    pk = _labeled_pk(label)
+    if pk is None:
         return None
     model = apps.get_model(conf.account_model_label())
     try:
         return model._default_manager.filter(pk=pk).first()
     except (ValueError, TypeError, ValidationError):
         return None
+
+
+def names_account(label: str, billing: BillingAccount) -> bool:
+    """``label`` names the billing's account."""
+    pk = _labeled_pk(label)
+    return pk is not None and pk == apps.get_model(conf.account_model_label())._meta.pk.to_python(billing.account_id)
+
+
+def label_of(subscription: dict) -> str:
+    """The ``metadata.bucli_account`` a subscription carries, or ``""``."""
+    metadata = subscription.get("metadata")
+    return str(metadata.get(ACCOUNT_METADATA_KEY) or "") if isinstance(metadata, dict) else ""
 
 
 def _client(client: Bucli | None) -> Bucli:
@@ -117,11 +153,39 @@ def subscription_items(subscription: dict) -> list[dict]:
     return list(items.get("data") or []) if isinstance(items, dict) else []
 
 
+def _metadata(price: Any, key: str) -> str:
+    metadata = price.get("metadata") if isinstance(price, dict) else None
+    return str(metadata.get(key) or "").strip() if isinstance(metadata, dict) else ""
+
+
+def plan_of(price: Any, plans: dict[str, str] | None = None) -> str:
+    """The plan ``price`` gives, or ``""``: the one ``BUCLI_PRICE_PLANS`` says, else
+    its ``metadata.bucli_plan`` when it is one of ``BUCLI_PLANS`` (only from the
+    whole object: an id has no metadata)."""
+    plans = conf.price_plans() if plans is None else plans
+    price_id = ref(price)
+    if price_id in plans:
+        return plans[price_id]
+    named = _metadata(price, PLAN_METADATA_KEY)
+    return named if named and named in conf.plans() else ""
+
+
 def base_item(subscription: dict, plans: dict[str, str] | None = None) -> tuple[dict | None, str]:
     """``(item, price_id)`` of the item that sets the plan: the first whose price is
-    in ``BUCLI_PRICE_PLANS``, else the subscription's ``price`` (its first item)."""
+    in ``BUCLI_PRICE_PLANS``, else the first whose price names its plan
+    (``plan_of``), else the subscription's ``price`` (its first item).
+
+    With ``BUCLI_PLANS``, a price mapped to ``""`` (a seat) comes after every
+    price that gives a plan: it never takes the plan away."""
     plans = conf.price_plans() if plans is None else plans
     items = subscription_items(subscription)
+    if conf.plans():
+        for item in items:
+            if plans.get(ref(item.get("price"))):
+                return item, ref(item.get("price"))
+        for item in items:
+            if plan_of(item.get("price"), plans):
+                return item, ref(item.get("price"))
     for item in items:
         price_id = ref(item.get("price"))
         if price_id in plans:
@@ -134,28 +198,51 @@ def _snapshot(billing: BillingAccount) -> dict[str, Any]:
     return {field: getattr(billing, field) for field in TRACKED_FIELDS}
 
 
-def _should_track(billing: BillingAccount, subscription: dict) -> bool:
+def _should_track(billing: BillingAccount, subscription: dict, tracked: dict | None = None) -> bool:
     """A subscription other than the tracked one replaces it only when it runs,
     or when the tracked one is over (an old canceled subscription never
-    overwrites the active one)."""
+    overwrites the active one).
+
+    One that does not carry this account's ``metadata.bucli_account`` replaces
+    only one that is over: a payment link or a ``pk_`` checkout made with the
+    account's e-mail lands on its Bucli customer, and must not take the place
+    of a plan running, paused or waiting for its first payment.
+
+    ``tracked``: the tracked subscription as Bucli has it now (``sync``), whose
+    status is believed over the local copy's (``status=""``: it no longer exists)."""
     current = billing.bucli_subscription_id
     if not current or current == subscription.get("id"):
         return True
+    status = tracked.get("status") if tracked and tracked.get("id") == current else billing.status
+    if status and status not in ENDED_STATUSES and not names_account(label_of(subscription), billing):
+        return False
     if subscription.get("status") in RUNNING_STATUSES:
         return True
-    return billing.status in ENDED_STATUSES or not billing.status
+    return status in ENDED_STATUSES or not status
 
 
 def _apply(billing: BillingAccount, subscription: dict) -> None:
     plans = conf.price_plans()
-    _item, price_id = base_item(subscription, plans)
+    item, price_id = base_item(subscription, plans)
+    price = (item or {}).get("price")
+    if ref(price) != price_id:
+        price = subscription.get("price")
     billing.bucli_subscription_id = subscription.get("id") or ""
     billing.bucli_customer_id = ref(subscription.get("customer")) or billing.bucli_customer_id
     billing.status = subscription.get("status") or ""
     billing.price_id = price_id
-    billing.plan = plans.get(price_id, "")
-    if price_id and price_id not in plans:
-        logger.warning("Bucli: price %s of subscription %s is not in BUCLI_PRICE_PLANS", price_id, billing.pk)
+    billing.plan = plan_of(price, plans)
+    if price_id and price_id not in plans and not billing.plan:
+        # An error, except once the subscription is over.
+        logger.log(
+            logging.WARNING if billing.status in ENDED_STATUSES else logging.ERROR,
+            "Bucli: price %s of subscription %s (BillingAccount %s) gives no plan: add it to BUCLI_PRICE_PLANS, "
+            "or set its metadata.%s to one of BUCLI_PLANS, and run bucli_sync",
+            price_id,
+            billing.bucli_subscription_id,
+            billing.pk,
+            PLAN_METADATA_KEY,
+        )
     billing.pending_price_id = ref(subscription.get("pending_price"))
     billing.current_period_end = parse_datetime(subscription.get("current_period_end"))
     billing.trial_end = parse_datetime(subscription.get("trial_end"))
@@ -167,7 +254,9 @@ def _apply(billing: BillingAccount, subscription: dict) -> None:
             "id": item.get("id"),
             "price": ref(item.get("price")),
             "quantity": item.get("quantity"),
-            "plan": plans.get(ref(item.get("price"))),
+            "plan": plans[ref(item.get("price"))]
+            if ref(item.get("price")) in plans
+            else plan_of(item.get("price"), plans) or None,
         }
         for item in subscription_items(subscription)
     ]
@@ -201,7 +290,9 @@ def _freshness(billing: BillingAccount, subscription: dict) -> int | None:
     return (incoming > stored) - (incoming < stored)
 
 
-def store_subscription(billing: BillingAccount, subscription: dict, *, sequence: int | None = None) -> str:
+def store_subscription(
+    billing: BillingAccount, subscription: dict, *, sequence: int | None = None, tracked: dict | None = None
+) -> str:
     """Write ``subscription`` (fresh from Bucli) on the local copy, under the row's lock.
 
     Bucli's ``updated`` orders the copies of one subscription: one OLDER than
@@ -220,7 +311,7 @@ def store_subscription(billing: BillingAccount, subscription: dict, *, sequence:
             return STALE
         if freshness != 1 and sequence is not None and sequence < locked.last_event_sequence:
             return STALE
-        if not _should_track(locked, subscription):
+        if not _should_track(locked, subscription, tracked):
             return NOT_TRACKED
         before = _snapshot(locked)
         _apply(locked, subscription)
@@ -265,9 +356,102 @@ def store_subscription(billing: BillingAccount, subscription: dict, *, sequence:
 # ---------------------------------------------------------------------------
 
 
-def _check_price(price_id: str) -> None:
-    if price_id not in conf.price_plans():
-        raise UnknownPrice(f"El precio {price_id} no está en BUCLI_PRICE_PLANS.")
+#: What may be asked for: an id from a request goes in the URL.
+PRICE_ID = re.compile(r"price_[A-Za-z0-9]{1,58}")
+#: Bucli's default limit of items in a subscription: with ``BUCLI_PLANS``, a
+#: longer list is refused before asking for each price.
+MAX_ITEMS = 20
+
+
+def _read_price(api: Bucli, price_id: str) -> dict | None:
+    """The price as Bucli has it now, or ``None``: only that same price is believed."""
+    try:
+        price = api.prices.retrieve(price_id)
+    except InvalidRequestError as error:
+        if error.code != "resource_missing":
+            raise
+        return None
+    return price if price.get("object") == "price" and price.get("id") == price_id else None
+
+
+def _is_private(price: dict) -> bool:
+    """``private`` in Bucli: sold only to a customer the merchant names. These
+    services never know whether a price id came from the browser, so they never
+    sell one — the merchant does, from Bucli."""
+    return price.get("private") is True
+
+
+def _on_sale(price: dict) -> bool:
+    named = _metadata(price, PLAN_METADATA_KEY)
+    return (
+        price.get("active") is True
+        and price.get("type") == "recurring"
+        and _metadata(price, CHECKOUT_METADATA_KEY).lower() == "true"
+        # A plan not allowed (yet) is not an add-on: it would give its plan
+        # to whoever bought it the day the setting has it.
+        and (not named or named in conf.plans())
+    )
+
+
+def _check_prices(price_ids: list[str], client: Bucli | None) -> dict[str, dict]:
+    """Refuse (``UnknownPrice``) what the account may not buy by itself. Returns
+    the prices read from Bucli.
+
+    Every price is read: none may be ``private`` (map included). Without
+    ``BUCLI_PLANS``, one price of ``BUCLI_PRICE_PLANS`` is enough. With it, at
+    least one must give a plan and EVERY price out of the map — seats and
+    add-ons too, also beside one of the map — must be on sale in Bucli: whatever
+    is bought today may give a plan tomorrow (its label or the map changes, the
+    item that set the plan goes)."""
+    plans = conf.price_plans()
+    with_plans = bool(conf.plans())
+    if not with_plans and not any(price_id in plans for price_id in price_ids):
+        raise UnknownPrice(
+            f"Ningún precio da un plan: revisa BUCLI_PRICE_PLANS, o BUCLI_PLANS y metadata.{PLAN_METADATA_KEY}."
+        )
+    if len(price_ids) > MAX_ITEMS:
+        raise UnknownPrice(f"Una suscripción admite hasta {MAX_ITEMS} ítems.")
+    asked = list(dict.fromkeys(price_ids))
+    if not all(isinstance(price_id, str) and PRICE_ID.fullmatch(price_id) for price_id in asked):
+        raise UnknownPrice("Cada precio debe ser el id de un precio de Bucli (price_…).")
+    found = not with_plans or any(plans.get(price_id) for price_id in price_ids)
+    read: dict[str, dict] = {}
+    for price_id in asked:
+        price = _read_price(_client(client), price_id)
+        if price is None or _is_private(price) or (with_plans and price_id not in plans and not _on_sale(price)):
+            raise UnknownPrice(f"El precio {price_id} no está a la venta.")
+        read[price_id] = price
+        found = found or bool(plan_of(price, plans))
+    if not found:
+        raise UnknownPrice(
+            f"Ningún precio da un plan: revisa BUCLI_PRICE_PLANS, o BUCLI_PLANS y metadata.{PLAN_METADATA_KEY}."
+        )
+    return read
+
+
+def _plan_item(items: list[dict], subscription: dict, price_id: str, read: dict[str, dict]) -> tuple[dict, str]:
+    """``(item, its price)`` that a change to ``price_id`` replaces. Refused when
+    another item would then set the plan (the account would get a plan other
+    than the one it asked for) and, with ``BUCLI_PLANS``, when no item gives one
+    now: the first may be the seats, and the change would charge one plan per seat."""
+    item, current = base_item(subscription)
+    if item is None or not item.get("id"):
+        raise NotSubscribed("No se encontró el ítem del plan en la suscripción.")
+    if conf.plans() and not plan_of(item.get("price")):
+        raise BillingStateError(
+            f"Ningún ítem de la suscripción da un plan: corrige metadata.{PLAN_METADATA_KEY} de su precio o "
+            "BUCLI_PRICE_PLANS."
+        )
+    target = read.get(price_id, price_id)
+    after = [{**row, "price": target} if row.get("id") == item["id"] else row for row in items]
+    then, _price_id = base_item({**subscription, "price": None, "items": {"data": after}})
+    if then is None or then.get("id") != item["id"]:
+        raise BillingStateError("Otro ítem de la suscripción fijaría el plan: cámbialo desde Bucli.")
+    return item, current
+
+
+#: Bucli's limit for a customer's ``external_id``.
+EXTERNAL_ID_MAX_LENGTH = 120
 
 
 def _find_customer(api: Bucli, *, external_id: str | None, email: str) -> str:
@@ -291,9 +475,14 @@ def ensure_customer(
     fiscal: dict[str, Any] | None = None,
     client: Bucli | None = None,
 ) -> BillingAccount:
-    """The account's Bucli customer: the linked one, the one found (by
-    ``external_id`` when given — one customer per account, two companies of
-    one owner never mixed — else by e-mail) or a new one. Saves the link.
+    """The account's Bucli customer: the linked one, the one found by
+    ``external_id`` (one customer per account, two companies of one owner never
+    mixed) or a new one. Saves the link.
+
+    Without ``external_id``, the account's label (``bucli_account``) is: a
+    customer without one is found by its e-mail, and a payment link or a ``pk_``
+    checkout with that e-mail would land on it. Only a label longer than Bucli
+    allows falls back to the e-mail.
 
     ``fiscal`` is the customer's data for the electronic invoice (see
     ``DATOS-DEL-CLIENTE.md``): sent when the customer is created; an existing
@@ -301,8 +490,11 @@ def ensure_customer(
     billing = get_billing_account(account)
     if billing.bucli_customer_id:
         return billing
-    if external_id is not None:
+    if external_id is not None and str(external_id) != "":
         external_id = str(external_id)
+    else:
+        label = account_label(billing.account)
+        external_id = label if len(label) <= EXTERNAL_ID_MAX_LENGTH else None
     api = _client(client)
     customer_id = _find_customer(api, external_id=external_id, email=email)
     if not customer_id:
@@ -389,7 +581,7 @@ def start_checkout(
 
     One plan (``price_id``, + ``quantity``) or several items
     (``items=[("price_pro", 1), {"price": "price_seat", "quantity": 3}]``: the plan,
-    extra seats, add-ons; at least one price must be in ``BUCLI_PRICE_PLANS``).
+    extra seats, add-ons). ``_check_prices`` says what may be bought.
     The subscription it creates carries ``metadata.bucli_account`` (plus
     ``subscription_metadata``), so a webhook or ``discover`` finds the account.
 
@@ -399,19 +591,16 @@ def start_checkout(
         raise ValueError("start_checkout necesita success_url y email.")
     if (price_id is None) == (items is None):
         raise ValueError("Envía price_id o items, uno de los dos.")
+    if get_billing_account(account).is_running:
+        raise AlreadySubscribed("La cuenta ya tiene una suscripción en curso: cambia el plan o abre el portal.")
     if items is not None:
         if quantity is not None:
             raise ValueError("Con items, cada ítem lleva su quantity.")
         lines = _line_items(items)
-        plans = conf.price_plans()
-        if not any(line["price"] in plans for line in lines):
-            raise UnknownPrice("Ninguno de los precios de items está en BUCLI_PRICE_PLANS.")
+        _check_prices([line["price"] for line in lines], client)
     else:
-        _check_price(price_id)
+        _check_prices([price_id], client)
         lines = None
-    billing = get_billing_account(account)
-    if billing.is_running:
-        raise AlreadySubscribed("La cuenta ya tiene una suscripción en curso: cambia el plan o abre el portal.")
     linked = bool(get_billing_account(account).bucli_customer_id)
     billing = ensure_customer(
         account, email, name=name, external_id=external_id, phone=phone, fiscal=fiscal, client=client
@@ -458,16 +647,14 @@ def preview_plan_change(account, price_id: str, *, client: Bucli | None = None) 
     show its ``amount`` and lines, then call ``change_plan(...,
     proration_behavior="create_prorations", expected_amount=quote["amount"])``.
     Nothing changes."""
-    _check_price(price_id)
+    read = _check_prices([price_id], client)
     billing = get_billing_account(account)
     api = _client(client)
     subscription = api.subscriptions.retrieve(_running_subscription(billing))
     items = subscription_items(subscription)
     if len(items) <= 1:
         return api.subscriptions.preview(subscription["id"], price=price_id)
-    item, _current = base_item(subscription)
-    if item is None or not item.get("id"):
-        raise NotSubscribed("No se encontró el ítem del plan en la suscripción.")
+    item, _current = _plan_item(items, subscription, price_id, read)
     target = [
         {"id": row["id"], "price": price_id if row.get("id") == item["id"] else ref(row.get("price"))}
         | ({"quantity": row["quantity"]} if row.get("quantity") is not None else {})
@@ -484,7 +671,8 @@ def change_plan(
     expected_amount: int | None = None,
     client: Bucli | None = None,
 ) -> BillingAccount:
-    """Change the plan (the item whose price is in ``BUCLI_PRICE_PLANS``).
+    """Change the plan (``base_item``) to a price that gives one and may be bought
+    (``_check_prices``).
 
     ``proration_behavior="none"`` (the default): it applies now and is billed
     from the next period. ``"create_prorations"`` with ``expected_amount`` (the
@@ -493,11 +681,11 @@ def change_plan(
     failure arrives as ``subscription.update_failed``); a downgrade waits for the
     renewal. A stale amount raises ``bucli.InvalidRequestError`` with
     ``code == "quote_changed"`` and the new quote in ``error.quote``."""
-    _check_price(price_id)
     if proration_behavior not in (NO_PRORATION, PRORATE):
         raise ValueError('proration_behavior es "none" o "create_prorations".')
     if proration_behavior == PRORATE and expected_amount is None:
         raise ValueError("Con create_prorations envía expected_amount: el amount de preview_plan_change.")
+    read = _check_prices([price_id], client)
     change = {"proration_behavior": proration_behavior}
     if proration_behavior == PRORATE:
         change["expected_amount"] = expected_amount
@@ -512,9 +700,7 @@ def change_plan(
         is_subscription = isinstance(updated, dict) and updated.get("object") == "subscription"
         subscription = updated if is_subscription else api.subscriptions.retrieve(subscription["id"])
     else:
-        item, current = base_item(subscription)
-        if item is None or not item.get("id"):
-            raise NotSubscribed("No se encontró el ítem del plan en la suscripción.")
+        item, current = _plan_item(items, subscription, price_id, read)
         if current != price_id:
             api.subscription_items.update(item["id"], price=price_id, **change)
         subscription = api.subscriptions.retrieve(subscription["id"])
@@ -547,18 +733,35 @@ def reactivate(account, *, client: Bucli | None = None) -> BillingAccount:
     return billing
 
 
-def _pick(candidates: list[dict], tracked: str) -> dict | None:
-    """The subscription the account should follow: a running one (the tracked
-    first), else the tracked one, else the newest."""
+def _pick(candidates: list[dict], billing: BillingAccount) -> dict | None:
+    """The subscription the account should follow: a running one labeled for the
+    account, else the tracked one if running or not over (paused, waiting for
+    its first payment), else another running one, else the tracked one, else
+    one labeled for it, else the newest. One labeled for another account is
+    never picked; a sync after a crossed purchase gives the account back its
+    own subscription."""
+    tracked = billing.bucli_subscription_id
+
+    def mine(sub: dict) -> bool:
+        return names_account(label_of(sub), billing)
+
+    def followed(sub: dict) -> bool:
+        return sub.get("id") == tracked
+
+    candidates = [sub for sub in candidates if not label_of(sub) or mine(sub) or followed(sub)]
     running = [sub for sub in candidates if sub.get("status") in RUNNING_STATUSES]
     for sub in running:
-        if sub.get("id") == tracked:
+        if mine(sub):
+            return sub
+    for sub in candidates:
+        if followed(sub) and sub.get("status") not in ENDED_STATUSES:
             return sub
     if running:
         return running[0]
-    for sub in candidates:
-        if sub.get("id") == tracked:
-            return sub
+    for test in (followed, mine):
+        for sub in candidates:
+            if test(sub):
+                return sub
     return candidates[0] if candidates else None
 
 
@@ -577,11 +780,14 @@ def sync(account, *, client: Bucli | None = None) -> BillingAccount:
         except InvalidRequestError as error:
             if error.code != "resource_missing":
                 raise
-    chosen = _pick(candidates, billing.bucli_subscription_id)
+    chosen = _pick(candidates, billing)
     if chosen is None:
         BillingAccount.objects.filter(pk=billing.pk).update(last_synced_at=timezone.now())
         return billing
-    store_subscription(billing, chosen)
+    tracked = next((c for c in candidates if c.get("id") == billing.bucli_subscription_id), None)
+    if tracked is None and billing.bucli_subscription_id:
+        tracked = {"id": billing.bucli_subscription_id, "status": ""}  # gone from Bucli
+    store_subscription(billing, chosen, tracked=tracked)
     return billing
 
 

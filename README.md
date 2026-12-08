@@ -227,6 +227,9 @@ INSTALLED_APPS = [
 BUCLI_SECRET_KEY = env("BUCLI_SECRET_KEY")          # sk_test_… en staging, sk_live_… en producción
 BUCLI_WEBHOOK_SECRET = env("BUCLI_WEBHOOK_SECRET")  # el whsec_… del endpoint (una lista durante una rotación)
 BUCLI_ACCOUNT_MODEL = "tenants.Tenant"              # el modelo dueño de la suscripción
+
+# Qué plan da cada precio: usa una de las dos opciones, o ambas (ver «Qué plan da cada precio»)
+BUCLI_PLANS = ["basic", "pro"]                      # planes que un precio de Bucli puede indicar en su metadata
 BUCLI_PRICE_PLANS = {                               # precios de Bucli → planes internos
     "price_AbC…": "basic",
     "price_DeF…": "pro",
@@ -240,6 +243,36 @@ BUCLI_FREE_PLAN = "free"
 ```
 
 Las llaves viven solo en el servidor. **`BUCLI_ACCOUNT_MODEL` se fija antes del primer `migrate` y no se cambia después**, igual que `AUTH_USER_MODEL`.
+
+#### Qué plan da cada precio
+
+La librería lo busca en este orden:
+1. **`BUCLI_PRICE_PLANS`**: si el precio está en el mapa, manda el mapa.
+2. **El precio en Bucli**: su `metadata.bucli_plan`, si es exactamente uno de los planes de `BUCLI_PLANS`. Sin `BUCLI_PLANS`, esa metadata no se lee. Así, un precio nuevo de un plan que ya existe no necesita un despliegue.
+
+| `metadata` del precio | Qué hace |
+|---|---|
+| `bucli_plan: "pro"` | La suscripción que lo use recibe el plan `pro`. Los servicios de esta librería no lo venden: sirve para un precio acordado con un cliente, que el comercio asigna desde Bucli. |
+| `bucli_plan: "pro"` y `bucli_checkout: "true"` | Además, una cuenta puede comprarlo con `start_checkout` o pasar a él con `change_plan`. |
+| `bucli_checkout: "true"` | Un puesto o un adicional: se puede comprar junto a un plan y no da ninguno. |
+
+```python
+client.prices.update("price_…", metadata={"bucli_plan": "pro"})                            # solo por asignación
+client.prices.update("price_…", metadata={"bucli_plan": "pro", "bucli_checkout": "true"})  # a la venta
+client.prices.update("price_…", metadata={"bucli_checkout": ""})                           # sin compras nuevas
+```
+
+Bucli combina la metadata enviada con la que ya tiene el precio: para quitar una clave, envíala vacía. Quitar `bucli_checkout` no cierra las sesiones de pago abiertas ni cancela los cambios programados.
+
+- **Dar un plan no es estar a la venta.** El `price_id` suele llegar en una petición. Por eso `start_checkout`, `preview_plan_change` y `change_plan` consultan en Bucli **cada precio**, también los del mapa, y lanzan `UnknownPrice` si alguno no existe o es **privado** (`private: true` en Bucli): un precio privado lo vende solo el comercio, desde Bucli, al cliente que indique. Admiten hasta 20 ítems, cada uno con el formato de un id de precio (`price_…`).
+- **Con `BUCLI_PLANS`**, además, cada precio que no esté en el mapa, aunque otro sí lo esté, debe estar activo, ser recurrente y tener `bucli_checkout: "true"`, también los puestos y adicionales. Si tiene `bucli_plan`, debe ser uno de `BUCLI_PLANS`. **Antes de activar `BUCLI_PLANS`, pon `bucli_checkout: "true"` en los puestos y adicionales que vendas y no estén en el mapa.**
+- **Sin `BUCLI_PLANS`**, como antes, basta con que un precio esté en el mapa; de los demás solo se revisa que existan y no sean privados. Los precios del mapa se venden aunque no tengan `bucli_checkout`: si uno es solo para algunos clientes, márcalo privado en Bucli.
+- **Compras con una llave publicable (`pk_`) o un link de pago.** No pasan por estos servicios, y Bucli no conoce `bucli_checkout`: quien tenga el ID de un precio activo podría comprarlo con tu `pk_`, y cualquiera con su link de pago también. Bucli sí rechaza en esos canales los precios **privados**: marca así los precios acordados con un cliente, en vez de confiar solo en `bucli_checkout`. Una compra así queda en el cliente de Bucli que tenga ese correo, pero nunca reemplaza el plan en curso de una cuenta (ver «Qué compra es de cada cuenta»).
+- **Con varios ítems**, el plan es el del primer precio que esté en el mapa o, si no hay ninguno, el del primero que tenga un `bucli_plan` permitido. No les pongas un plan a los puestos ni a los adicionales, ni en el mapa ni con `bucli_plan`. Con `BUCLI_PLANS`, un precio con plan vacío (`""`) en el mapa nunca tiene prioridad sobre uno que sí dé un plan. Antes de sacar un precio del mapa, ponle su `bucli_plan` (y `bucli_checkout: "true"` si lo sigues vendiendo) y revisa las suscripciones con más de un precio que dé un plan. `preview_plan_change` y `change_plan` lanzan `BillingStateError`, sin cambiar nada, si otro ítem pasara a fijar el plan o, con `BUCLI_PLANS`, si ningún ítem da uno: el primero podría ser el de los puestos, y se cobraría un plan por cada puesto.
+- **Un precio privado** (con o sin `BUCLI_PLANS`, también en el mapa) y, **con `BUCLI_PLANS`, uno que no esté en el mapa ni a la venta** (archivado o retirado): una cuenta que lo tenga puede pasar a otro que se pueda comprar, pero no volver al suyo con `change_plan`. Tampoco uses `change_plan` para deshacer un cambio programado: con esos precios lanza `UnknownPrice` y, con varios ítems, elegir el precio actual no cambia nada. Eso lo hace el comercio desde Bucli.
+- **Quien puede editar los precios en Bucli decide qué plan de `BUCLI_PLANS` da cada uno y cuáles se venden.** Incluye solo los planes que se puedan asignar así. Los nombres de plan no distinguen productos: si una cuenta de Bucli vende dos SaaS, usa nombres distintos en cada uno (`klopi_pro`, no `pro`), o un precio del otro producto daría aquí su plan.
+- **`private` lo agrega Bucli.** Si la API que usas todavía no lo envía, ningún precio cuenta como privado: despliega primero esa versión de Bucli. Con una llave limitada que no vea el campo pasa lo mismo, así que usa una `sk_` sin límites.
+- **Si un precio no da ningún plan**, la suscripción se guarda con `plan=""`, `access.current_plan()` devuelve `None` mientras tenga acceso pago y se registra un error (o una advertencia, si ya terminó). Corrige la metadata o el mapa y ejecuta `bucli_sync`: cambiar la metadata de un precio no actualiza por sí solo las copias guardadas.
 
 ### 2. URL del webhook y migraciones
 
@@ -285,7 +318,7 @@ def subscribe(request, price_id):
 ```
 
 `start_checkout` hace tres cosas:
-1. Crea el cliente de Bucli, o reusa el vinculado o el que ya tenga ese `external_id` (sin él, ese correo).
+1. Crea el cliente de Bucli, o reusa el vinculado o el que ya tenga ese `external_id`. Sin `external_id` (o con `""`), usa como tal la etiqueta de la cuenta (`"tenants.tenant:<pk>"`): un cliente no se toma solo por su correo, porque un link de pago o una `pk_` con ese correo caen en él. La única excepción es una etiqueta de más de 120 caracteres, el límite de Bucli: entonces busca por correo, como antes.
 2. Guarda el vínculo en `BillingAccount`.
 3. Abre la sesión con `client_reference_id = tenant.pk` y `metadata.bucli_account = "tenants.tenant:<pk>"`, y la suscripción que crea lleva lo mismo en su metadata (`subscription_data`).
 
@@ -300,7 +333,7 @@ session = services.start_checkout(
 )
 ```
 
-Al menos un precio debe estar en `BUCLI_PRICE_PLANS` (el que fija el plan).
+Qué precios se pueden comprar: ver «Qué plan da cada precio».
 
 **Los datos de la factura electrónica (`fiscal`).** Cuando el comercio tiene activa la facturación electrónica, Bucli emite la factura de cada cobro a nombre de quien paga, así que el cliente lleva sus datos fiscales completos: tipo de persona, documento con su DV, razón social o nombres, dirección y municipio DANE, y las responsabilidades del RUT. `fiscal` va entero; si la cuenta todavía no los tiene completos, no lo mandes. Cuando cambian los datos de la cuenta, mándalos otra vez desde una tarea, después del commit:
 
@@ -310,7 +343,7 @@ services.sync_customer(tenant, name=tenant.name, email=owner_email, phone=phone,
 
 `sync_customer` envía solo lo que no sea `None` y no hace nada si la cuenta aún no tiene cliente en Bucli. `start_checkout` de una cuenta ya vinculada también manda el `phone` y el `fiscal` que reciba. Si `email` cambia, puede responder `409 resource_already_exists` cuando otro cliente sin `external_id` ya tiene ese correo.
 
-**Si ya tenías clientes sin `external_id`:** con `external_id` el cliente se busca solo por él. Una cuenta sin vincular cuyo cliente viejo no tiene `external_id` recibe uno nuevo. Antes de pasar a `external_id`, vincúlalas con `services.link` o ponles su `external_id` (`client.customers.update(id, external_id=…)`).
+**Si ya tenías clientes sin `external_id`:** el cliente se busca solo por `external_id` (el tuyo o la etiqueta de la cuenta). Una cuenta sin vincular cuyo cliente viejo no tiene `external_id` recibe uno nuevo. Antes de actualizar, vincúlalas con `services.link` o ponles su `external_id` (`client.customers.update(id, external_id=…)`). Las cuentas ya vinculadas no cambian.
 
 **La página de `success_url` no activa nada.** Muestra «Estamos confirmando tu pago» y consulta `has_access(tenant)` cada pocos segundos. La activación llega por el webhook, o por `services.sync(tenant)` si quieres forzarla.
 
@@ -329,7 +362,7 @@ services.reactivate(tenant)                      # deshace la cancelación progr
 services.sync(tenant)                            # vuelve a leer de Bucli
 ```
 
-Con varios ítems (plan base + puestos), `change_plan` cambia el ítem cuyo precio está en `BUCLI_PRICE_PLANS`. Los puestos se manejan con `client.subscription_items` (`bucli.contrib.django.conf.get_client()` da el cliente configurado).
+Con varios ítems (plan base + puestos), `change_plan` cambia el ítem del plan (ver «Qué plan da cada precio»). Los puestos se manejan con `client.subscription_items` (`bucli.contrib.django.conf.get_client()` da el cliente configurado).
 
 ### 5. La regla de acceso
 
@@ -413,6 +446,16 @@ Para encontrar la cuenta busca, en este orden:
 2. el `client_reference_id` del checkout;
 3. `metadata.bucli_account` de la suscripción;
 4. el cliente, solo si una sola cuenta lo tiene. Bucli guarda un cliente por correo, así que dos empresas de la misma persona comparten cliente.
+
+#### Qué compra es de cada cuenta
+
+Una compra hecha con un link de pago o una `pk_` no lleva `client_reference_id` ni `metadata.bucli_account`, y Bucli la deja en el cliente sin `external_id` que ya tenga ese correo. Por eso una suscripción **sin la etiqueta de la cuenta** (`metadata.bucli_account`) solo reemplaza a la que la cuenta sigue cuando esa ya terminó (cancelada o vencida sin pagar). Si la de la cuenta está en curso, en prueba, en mora, pausada o esperando su primer pago, los eventos de la otra responden `not_tracked` y no tocan el plan, aunque alguien la cancele.
+
+- **`event_processed` con `outcome="not_tracked"`** trae la cuenta, pero el evento es de una suscripción que la cuenta no sigue: una anterior suya (por ejemplo, el reembolso de una factura vieja) o una compra de otra persona con su correo. No cambies el plan ni el acceso con esos eventos, y no le avises a la cuenta de un pago sin revisar de qué suscripción es.
+- Una cuenta **sin suscripción vigente** (nueva o con la suya terminada) sí recibe por su cliente una suscripción sin etiqueta, por ejemplo una creada a mano en Bucli. Las cuentas creadas con esta versión tienen un cliente con `external_id`, así que una compra por link con su correo queda en otro cliente y llega como `unmatched`: para volver a comprar, que usen el botón de tu SaaS (`start_checkout`).
+- **Para reemplazar a mano la suscripción de una cuenta**, ponle a la nueva `metadata.bucli_account` o cambia el precio de la que ya tiene. Si creas una sin etiqueta y cancelas la anterior, la cuenta queda cancelada hasta el próximo evento de la nueva o hasta `bucli_sync`.
+- `bucli_sync` prefiere la suscripción con la etiqueta de la cuenta, mantiene la que sigue mientras no termine y nunca toma una con la etiqueta de otra. Lee el estado de Bucli, no la copia local. Después de actualizar a esta versión, corre `bucli_sync --all`: devuelve a cada cuenta su suscripción si una compra ajena la había reemplazado, siempre que la suya lleve la etiqueta; si no, vincúlala con `services.link`.
+- La etiqueta es `"<BUCLI_ACCOUNT_MODEL en minúsculas>:<pk>"`. Al leerla no importan las mayúsculas del modelo, y el pk se compara como lo lee el modelo (`042` es `42`).
 
 **Rotar el secreto:** `client.webhook_endpoints.roll_secret("we_…")` y despliega el nuevo antes de 24 horas. Mientras tanto, cada entrega trae dos `v1` y la verificación acepta cualquiera. Si prefieres desplegar primero, pon temporalmente `BUCLI_WEBHOOK_SECRET = ["whsec_viejo", "whsec_nuevo"]`.
 

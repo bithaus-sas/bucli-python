@@ -3,6 +3,7 @@
 import datetime
 import io
 import json
+from unittest import mock
 from urllib.parse import parse_qsl, urlsplit
 
 import pytest
@@ -41,11 +42,14 @@ class StartCheckoutTests(BucliTestCase):
         )
         assert session.url.startswith("https://pay.bucli.co/c/")
         customer = body_of(self.api_calls("POST", "/customers")[0])
+        label = f"tenants.tenant:{self.tenant.pk}"
         assert customer == {
             "email": "ana@tienda.co",
             "name": "Ana",
-            "metadata": {"bucli_account": f"tenants.tenant:{self.tenant.pk}"},
+            "external_id": label,
+            "metadata": {"bucli_account": label},
         }
+        assert query_of(self.api_calls("GET", "/customers")[0]) == {"external_id": label, "limit": "1"}
         sent = body_of(self.api_calls("POST", "/checkout_sessions")[0])
         assert sent["customer"] == "cus_new" and sent["price"] == "price_pro"
         assert sent["client_reference_id"] == str(self.tenant.pk)
@@ -54,13 +58,39 @@ class StartCheckoutTests(BucliTestCase):
         assert billing.bucli_customer_id == "cus_new"
         assert billing.status == "" and not access.has_access(self.tenant), "success_url never activates"
 
-    def test_reuses_the_customer_with_that_email(self):
+    def test_reuses_the_customer_with_the_account_s_label(self):
         self.api.get(f"{API}/customers", json=page([{"id": "cus_old", "object": "customer"}], "/v1/customers"))
         self.open_session()
         services.start_checkout(self.tenant, "price_basic", "https://app.co/ok", None, "ana@tienda.co")
-        assert query_of(self.api_calls("GET", "/customers")[0]) == {"email": "ana@tienda.co", "limit": "1"}
+        label = f"tenants.tenant:{self.tenant.pk}"
+        assert query_of(self.api_calls("GET", "/customers")[0]) == {"external_id": label, "limit": "1"}
         assert not self.api_calls("POST", "/customers")
         assert BillingAccount.objects.get(account=self.tenant).bucli_customer_id == "cus_old"
+
+    def test_never_takes_a_customer_by_its_email_alone(self):
+        """A customer without ``external_id`` is the one a payment link or a
+        ``pk_`` checkout with that e-mail lands on: the account gets its own."""
+        self.api.get(f"{API}/customers", json=page([], "/v1/customers"))
+        self.api.post(f"{API}/customers", json={"id": "cus_own", "object": "customer"})
+        self.open_session()
+        services.start_checkout(self.tenant, "price_basic", "https://app.co/ok", None, "ana@tienda.co")
+        assert all("email" not in query_of(call) for call in self.api_calls("GET", "/customers"))
+        assert BillingAccount.objects.get(account=self.tenant).bucli_customer_id == "cus_own"
+
+    def test_an_empty_external_id_is_no_external_id(self):
+        self.api.get(f"{API}/customers", json=page([], "/v1/customers"))
+        self.api.post(f"{API}/customers", json={"id": "cus_own", "object": "customer"})
+        services.ensure_customer(self.tenant, "ana@tienda.co", external_id="")
+        label = f"tenants.tenant:{self.tenant.pk}"
+        assert query_of(self.api_calls("GET", "/customers")[0]) == {"external_id": label, "limit": "1"}
+        assert body_of(self.api_calls("POST", "/customers")[0])["external_id"] == label
+
+    def test_a_label_too_long_for_bucli_falls_back_to_the_email(self):
+        self.api.get(f"{API}/customers", json=page([{"id": "cus_mail", "object": "customer"}], "/v1/customers"))
+        with mock.patch.object(services, "EXTERNAL_ID_MAX_LENGTH", 5):
+            services.ensure_customer(self.tenant, "ana@tienda.co")
+        assert query_of(self.api_calls("GET", "/customers")[0]) == {"email": "ana@tienda.co", "limit": "1"}
+        assert BillingAccount.objects.get(account=self.tenant).bucli_customer_id == "cus_mail"
 
     def test_reuses_the_linked_customer(self):
         BillingAccount.objects.create(account=self.tenant, bucli_customer_id="cus_linked", status="canceled")

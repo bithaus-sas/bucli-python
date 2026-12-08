@@ -14,4 +14,4 @@ class NotSubscribed(BillingStateError):  # noqa: N818
 
 
 class UnknownPrice(BillingStateError):  # noqa: N818
-    """The price is not in ``BUCLI_PRICE_PLANS``."""
+    """No price gives a plan, or one of them is not on sale (``services._check_prices``)."""
