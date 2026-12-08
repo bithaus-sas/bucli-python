@@ -4,6 +4,14 @@ Todos los cambios de esta librería. Formato [Keep a Changelog](https://keepacha
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-08
+
+### Added
+- `client.invoices.send(id)`: le envía al cliente el correo con el enlace para pagar la factura (`invoice.sent`).
+- Constantes `COLLECTION_METHODS` (`charge_automatically`, `send_invoice`), `PAYMENT_METHOD_TYPES` (`card`, `nequi`, `bancolombia_transfer`), `PAYMENT_METHOD_STATUSES` y `PAYMENT_SOURCE_*` (`wompi`, `page`, `manual`), y los eventos `invoice.sent` e `invoice.overdue` en `EVENT_TYPES`.
+- Django: la app atiende `invoice.sent` e `invoice.overdue` (busca la factura y la cuenta, y emite la señal), para mostrar al cliente una factura por pagar o vencida. Suscribe el endpoint a esos eventos.
+- Documentado: `collection_method` y `days_until_due` al crear o actualizar una suscripción, y la importación de fuentes `NEQUI` y `BANCOLOMBIA_TRANSFER`.
+
 ## [0.7.0] - 2026-12-08
 
 ### Added
