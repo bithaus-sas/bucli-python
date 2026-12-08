@@ -382,6 +382,7 @@ CASES = [
     ("invoices.list_lines", lambda c: c.invoices.list_lines("in_1"), "GET", "/invoices/in_1/lines", None, None),
     ("invoices.pay", lambda c: c.invoices.pay("in_1"), "POST", "/invoices/in_1/pay", {}, None),
     ("invoices.void", lambda c: c.invoices.void("in_1"), "POST", "/invoices/in_1/void", {}, None),
+    ("invoices.send", lambda c: c.invoices.send("in_1"), "POST", "/invoices/in_1/send", {}, None),
     ("payments.list", lambda c: c.payments.list(invoice="in_1"), "GET", "/payments", None, {"invoice": "in_1"}),
     ("payments.retrieve", lambda c: c.payments.retrieve("py_1"), "GET", "/payments/py_1", None, None),
     ("events.list", lambda c: c.events.list(type="invoice.*"), "GET", "/events", None, {"type": "invoice.*"}),

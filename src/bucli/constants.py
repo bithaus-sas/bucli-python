@@ -38,6 +38,40 @@ RUNNING_STATUSES = (TRIALING, ACTIVE, PAST_DUE)
 #: A subscription that will never bill again.
 ENDED_STATUSES = (CANCELED, INCOMPLETE_EXPIRED)
 
+#: A payment method's ``type``: a card, or a Nequi account the customer
+#: approved in their app for automatic charges.
+PAYMENT_METHOD_CARD = "card"
+PAYMENT_METHOD_NEQUI = "nequi"
+#: A Bancolombia account the customer authorized on the bank's site («Botón Bancolombia»).
+PAYMENT_METHOD_BANCOLOMBIA = "bancolombia_transfer"
+PAYMENT_METHOD_TYPES = (PAYMENT_METHOD_CARD, PAYMENT_METHOD_NEQUI, PAYMENT_METHOD_BANCOLOMBIA)
+#: A payment method's ``status``. Nequi (and a Bancolombia account) is born ``pending``
+#: while the customer approves it (in the app, on the bank's site), then ``available`` or ``failed``
+#: (``failure_code``: declined · expired · replaced · source_refused).
+PAYMENT_METHOD_PENDING = "pending"
+PAYMENT_METHOD_AVAILABLE = "available"
+PAYMENT_METHOD_FAILED = "failed"
+PAYMENT_METHOD_DETACHED = "detached"
+PAYMENT_METHOD_SUSPENDED = "suspended"
+PAYMENT_METHOD_STATUSES = (
+    PAYMENT_METHOD_PENDING,
+    PAYMENT_METHOD_AVAILABLE,
+    PAYMENT_METHOD_FAILED,
+    PAYMENT_METHOD_DETACHED,
+    PAYMENT_METHOD_SUSPENDED,
+)
+
+#: How a subscription's invoices are collected (``collection_method``): charged to the
+#: saved payment method, or emailed with a link to pay them on Bucli's page.
+CHARGE_AUTOMATICALLY = "charge_automatically"
+SEND_INVOICE = "send_invoice"
+COLLECTION_METHODS = (CHARGE_AUTOMATICALLY, SEND_INVOICE)
+#: A payment's ``source``: a charge of a saved method, paid by the customer on the
+#: invoice's page (``payment_method_type``: pse · nequi · bancolombia_transfer), or by hand.
+PAYMENT_SOURCE_WOMPI = "wompi"
+PAYMENT_SOURCE_PAGE = "page"
+PAYMENT_SOURCE_MANUAL = "manual"
+
 #: Every event type Bucli sends (the event types of Bucli's API).
 EVENT_TYPES = (
     "customer.created",
@@ -56,6 +90,8 @@ EVENT_TYPES = (
     "invoice.payment_failed",
     "invoice.voided",
     "invoice.updated",
+    "invoice.sent",
+    "invoice.overdue",
     "notice.sent",
     "charge.refunded",
     "invoice.fiscal_document.issued",

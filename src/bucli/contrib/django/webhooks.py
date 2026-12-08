@@ -44,6 +44,11 @@ INVOICE_EVENTS = frozenset(
     {
         "invoice.paid",
         "invoice.payment_failed",
+        # An invoice emailed to pay on its page (``send_invoice``), and its due
+        # date passed unpaid: the SaaS may show it to the account (the
+        # subscription's own events carry its state).
+        "invoice.sent",
+        "invoice.overdue",
         "invoice.fiscal_document.issued",
         "invoice.fiscal_document.rejected",
     }

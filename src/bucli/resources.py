@@ -219,6 +219,8 @@ class Subscriptions(Resource):
         ``default_payment_method``, ``trial_days`` o ``trial_end``, ``trial_key`` (una prueba por
         clave: ``409 trial_already_used``), ``billing_cycle_anchor`` (fecha futura: nace ``active``
         sin cobrar ahora), ``coupon``, ``overage_caps``, ``metadata``.
+        ``collection_method="send_invoice"`` (con ``days_until_due``, 1 a 60): cada factura se le
+        envía al cliente por correo para pagarla en su página, sin método guardado; nace ``active``.
         Las fechas pueden ir como ``datetime`` con zona horaria, ISO 8601 o timestamp Unix."""
         return self._post(self.path, params, idempotency_key=idempotency_key, expand=expand)
 
@@ -234,7 +236,8 @@ class Subscriptions(Resource):
     @route("PATCH", "/subscriptions/{id}")
     def update(self, subscription_id: str, **params: Any) -> BucliObject:
         """``price``, ``default_payment_method``, ``cancel_at_period_end`` (``False`` deshace una
-        cancelación programada), ``overage_caps``, ``metadata``.
+        cancelación programada), ``overage_caps``, ``metadata``, ``collection_method`` y
+        ``days_until_due`` (desde el próximo periodo).
 
         ``proration_behavior="none"`` (por defecto): el cambio aplica ya y se cobra desde el
         siguiente periodo. ``"create_prorations"`` con ``expected_amount`` (lo que dijo
@@ -422,9 +425,11 @@ class PaymentMethods(Resource):
 
     @route("POST", "/payment_methods")
     def create(self, *, idempotency_key: str | None = None, **params: Any) -> BucliObject:
-        """Importa una fuente de pago que ya existe en TU cuenta de Wompi:
-        ``customer``, ``wompi_payment_source_id`` (obligatorios), ``make_default``, ``metadata``
-        (guarda ahí tu ``legacy_id``). Idempotente por fuente."""
+        """Importa una fuente de pago que ya existe en TU cuenta de Wompi (una tarjeta, ``CARD``,
+        o una cuenta Nequi, ``NEQUI``, o Bancolombia, ``BANCOLOMBIA_TRANSFER``, ya aprobada):
+        ``customer``, ``wompi_payment_source_id``
+        (obligatorios), ``make_default``, ``metadata`` (guarda ahí tu ``legacy_id``). Idempotente
+        por fuente."""
         return self._post(self.path, params, idempotency_key=idempotency_key)
 
     def import_wompi_source(
@@ -510,6 +515,12 @@ class Invoices(Resource):
     def void(self, invoice_id: str, *, idempotency_key: str | None = None) -> BucliObject:
         """Anula una factura ``draft`` u ``open``."""
         return self._post(self._item(invoice_id, "/void"), {}, idempotency_key=idempotency_key)
+
+    @route("POST", "/invoices/{id}/send")
+    def send(self, invoice_id: str, *, idempotency_key: str | None = None) -> BucliObject:
+        """Le envía al cliente (otra vez) el correo con el enlace para pagar la factura en su página
+        (``hosted_invoice_url``: PSE, Nequi o su cuenta Bancolombia). Emite ``invoice.sent``."""
+        return self._post(self._item(invoice_id, "/send"), {}, idempotency_key=idempotency_key)
 
     @route("POST", "/invoices/{id}/mark_paid")
     def mark_paid(
