@@ -4,6 +4,9 @@ Todos los cambios de esta librería. Formato [Keep a Changelog](https://keepacha
 
 ## [Unreleased]
 
+### Fixed
+- Django: `services.link` con otra `subscription_id` olvida el `updated` guardado de la suscripción anterior. Antes, si la nueva tenía un `updated` más viejo, el `sync` la descartaba como `stale`: la cuenta quedaba con el ID nuevo pero con el estado, el plan y el periodo de la anterior.
+
 ## [0.8.0] - 2026-12-08
 
 ### Added

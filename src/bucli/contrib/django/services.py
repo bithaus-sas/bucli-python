@@ -795,11 +795,16 @@ def link(account, *, customer_id: str, subscription_id: str = "", client: Bucli 
     """Tie an account to an existing Bucli customer (and subscription), then sync.
 
     For customers migrated with ``import_subscriptions`` whose subscriptions do
-    not carry ``metadata.bucli_account``: use the ids of the import report."""
+    not carry ``metadata.bucli_account``: use the ids of the import report.
+
+    Another subscription forgets the ``updated`` stored for the old one: kept,
+    it made the sync compare the new one against it and skip it as ``stale``
+    when it was older, leaving the new id with the old one's status and plan."""
     billing = get_billing_account(account)
     fields = {"bucli_customer_id": customer_id, "updated_at": timezone.now()}
-    if subscription_id:
+    if subscription_id and subscription_id != billing.bucli_subscription_id:
         fields["bucli_subscription_id"] = subscription_id
+        fields["bucli_updated_at"] = None
     BillingAccount.objects.filter(pk=billing.pk).update(**fields)
     billing.refresh_from_db()
     return sync(billing, client=client)

@@ -447,6 +447,37 @@ class MigrationHelpersTests(BucliTestCase):
             "active",
         )
 
+    def test_link_to_an_older_subscription_applies_it(self):
+        old = subscription("sub_old", status="past_due", customer="cus_9", updated="2026-12-05T10:00:00Z")
+        new = subscription(
+            "sub_new",
+            customer="cus_9",
+            items=[item(price_id="price_basic", subscription_id="sub_new")],
+            updated="2026-11-20T10:00:00Z",
+        )
+        self.api.get(f"{API}/subscriptions", json=page([old], "/v1/subscriptions"))
+        services.link(self.tenant, customer_id="cus_9", subscription_id="sub_old")
+        assert BillingAccount.objects.get(account=self.tenant).status == "past_due"
+
+        self.api.replace("GET", f"{API}/subscriptions", json=page([old, new], "/v1/subscriptions"))
+        billing = services.link(self.tenant, customer_id="cus_9", subscription_id="sub_new")
+
+        billing.refresh_from_db()
+        assert (billing.bucli_subscription_id, billing.status, billing.plan) == ("sub_new", "active", "basic")
+        assert billing.bucli_updated_at == datetime.datetime(2026, 11, 20, 10, tzinfo=datetime.UTC)
+
+    def test_link_to_the_same_subscription_keeps_its_freshness(self):
+        current = subscription("sub_9", customer="cus_9", updated="2026-12-05T10:00:00Z")
+        self.api.get(f"{API}/subscriptions", json=page([current], "/v1/subscriptions"))
+        services.link(self.tenant, customer_id="cus_9", subscription_id="sub_9")
+
+        older = dict(current, status="past_due", updated="2026-12-01T10:00:00Z")
+        self.api.replace("GET", f"{API}/subscriptions", json=page([older], "/v1/subscriptions"))
+        billing = services.link(self.tenant, customer_id="cus_9", subscription_id="sub_9")
+
+        billing.refresh_from_db()
+        assert billing.status == "active", "an older copy of the same subscription never overwrites it"
+
 
 class SyncCustomerTests(BucliTestCase):
     def test_sends_the_account_s_data_to_its_customer(self):
